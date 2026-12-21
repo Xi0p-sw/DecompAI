@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Literal, Optional
+from weakref import WeakValueDictionary
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -107,8 +108,13 @@ def create_app(root, token=None, *, keys_dir=None):
     keys = KeyRegistry(keys_dir or root, token)
     reports = Reports(root)
     analysis = asyncio.Lock()
+    report_locks = WeakValueDictionary()
     slots = asyncio.Semaphore(4)
     app = FastAPI(title="DecompAI", version="1.0", swagger_ui_parameters={"validatorUrl": None})
+
+    def report_lock(digest):
+        # All callers run on the event loop. Drop idle locks with the last request.
+        return report_locks.setdefault(digest, asyncio.Lock())
 
     def stats():
         config = os.getenv("DECOMPAI_DB_CONFIG", str(Path.home() / ".config/decompai/database.json"))
@@ -213,9 +219,12 @@ def create_app(root, token=None, *, keys_dir=None):
             return value
 
     @app.get("/v1/reports/{sha256}")
-    def lookup(sha256: Digest, user=Depends(keys.user)):
+    async def lookup(sha256: Digest, user=Depends(keys.user)):
         """Return the shared report without uploading a sample."""
-        data = reports.get(sha256)
+        async with report_lock(sha256):
+            # The reader's key may have been revoked while a refresh was running.
+            await run_in_threadpool(keys.allow, user, "read", consume=False)
+            data = await run_in_threadpool(reports.get, sha256)
         if data is None:
             raise HTTPException(404, "Report not found")
         keys.record(user["id"], "HIT")
@@ -242,7 +251,7 @@ def create_app(root, token=None, *, keys_dir=None):
                     await asyncio.wait_for(receive(request, sample, size, sha256), timeout=60)
                 except asyncio.TimeoutError:
                     raise HTTPException(408, "Upload timed out")
-                async with analysis:
+                async with report_lock(sha256), analysis:
                     await run_in_threadpool(keys.allow, user, action, consume=False)
                     reply = await run_in_threadpool(reports.scan, sha256, sample, force, user["id"])
                     keys.record(user["id"], reply.headers["X-Cache"])

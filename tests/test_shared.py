@@ -155,6 +155,47 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(scan.call_count, 1)
         self.assertIsNotNone(Reports(self.root / "cache").get(self.digest))
 
+    def test_hash_lookup_during_another_users_reanalysis(self):
+        from decompai.pipeline import analyze
+
+        admin = (self.root / "cache" / "admin-token").read_text().strip()
+        alice = self.api("POST", "/v1/keys", admin, {"name": "Alice", "role": "trusted"})[1]
+        bob = self.api("POST", "/v1/keys", admin, {"name": "Bob"})[1]
+        writer = connection.Connection(os.environ["DECOMPAI_API_URL"], alice["token"])
+        reader = connection.Connection(os.environ["DECOMPAI_API_URL"], bob["token"])
+        original = remote.request("POST", self.digest, self.sample.read_bytes())
+        started = threading.Event()
+        release = threading.Event()
+
+        def delayed_analysis(*args):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return analyze(*args)
+
+        with patch("decompai.server.analyze", side_effect=delayed_analysis) as scan, ThreadPoolExecutor(2) as pool:
+            refresh = pool.submit(remote.scan, self.sample, self.root / "alice", "a.exe", True, profile=writer)
+            try:
+                self.assertTrue(started.wait(5))
+                read = pool.submit(remote.scan, self.sample, self.root / "bob", "b.exe", profile=reader)
+                deadline = time.monotonic() + 3
+                while str(bob["id"]) not in self.api("GET", "/v1/keys/stats", admin)[1]["last_seen"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertIsNone(remote.request("GET", "f" * 64, profile=reader))
+                self.assertFalse(read.done(), "Lookup returned before reanalysis finished")
+            finally:
+                release.set()
+            fresh, _ = refresh.result()
+            cached, _ = read.result()
+            self.assertEqual(scan.call_count, 1)
+        self.assertNotEqual(fresh["server_run_id"], original["run_id"])
+        self.assertEqual(cached["server_run_id"], fresh["server_run_id"])
+        self.assertEqual((fresh["server_cache"], cached["server_cache"]), ("MISS", "HIT"))
+        self.assertNotEqual(fresh["run_id"], cached["run_id"])
+        history = self.api("GET", "/v1/reports/" + self.digest + "/history", bob["token"])[1]
+        self.assertEqual([r["run_id"] for r in history["revisions"]], [fresh["server_run_id"], original["run_id"]])
+        self.assertEqual(history["revisions"][0]["author"], alice["id"])
+
     def test_migration(self):
         root = self.root / "legacy"
         root.mkdir()

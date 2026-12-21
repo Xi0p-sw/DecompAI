@@ -1,4 +1,6 @@
 """Append-only research results belonging to a single analysis run."""
+from contextlib import contextmanager
+
 import psycopg
 from psycopg.types.json import Jsonb
 
@@ -31,6 +33,30 @@ def load_run(run_id, *, snapshot_only=False):
         if snapshot_only or not _has_artifacts_table(conn):
             return row["report"], []
         return row["report"], _latest(conn, run_id)
+
+
+@contextmanager
+def upload_lock(digest):
+    """Serialize lookup through publication across clients sharing PostgreSQL."""
+    try:
+        config = configuration()
+        conn = connect(config) if config is not None else None
+    except (psycopg.Error, OSError, ValueError, TypeError):
+        # Offline analysis remains available without the shared cache.
+        conn = None
+    if conn is None:
+        yield
+        return
+    with conn:
+        # A session lock avoids an open transaction during Ghidra and is
+        # released on close, including when analysis or publication fails.
+        conn.autocommit = True
+        try:
+            conn.execute("SET statement_timeout = '3min'")
+            conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (digest,))
+        except psycopg.Error as exc:
+            raise ArtifactStorageError("Не удалось дождаться анализа этого файла. Повторите запрос.") from exc
+        yield
 
 
 def find_upload(digest, filename, size, *, deep, sandbox):
