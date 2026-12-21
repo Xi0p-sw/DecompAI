@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import connection, remote
+from .database.artifacts import upload_lock
 from .errors import ArtifactStorageError
 from .pipeline import analyze
 from .report_store import ReportStore
@@ -60,6 +61,17 @@ class LocalServer(ThreadingHTTPServer):
     def active_profile(self):
         profile = self.profile
         return profile if profile and not profile.paused else None
+
+    def analyze_local(self, path, digest, filename, size, *, force, deep, sandbox):
+        with upload_lock(digest):
+            if not force:
+                saved = self.reports.find_upload(digest, filename, size, deep=deep, sandbox=sandbox)
+                if saved is not None:
+                    report, created_at = saved
+                    return report, created_at, "local_db"
+            report, _ = analyze(path, self.out, display_name=filename, deep=deep, sandbox=sandbox,
+                                ghidra_session=self.ghidra_session)
+            return report, None, "local_new"
 
     def service_actions(self):
         if self.ghidra_session:
@@ -319,7 +331,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error(400, "Отчёт или RVA недоступны. Выберите внутреннюю функцию из углублённого отчёта.")
             with tempfile.TemporaryDirectory(prefix="decompai-upload-") as tmp:
                 path = Path(tmp) / "upload.bin"
-                digest = hashlib.sha256() if not function_request and force == "0" else None
+                shared = self.server.active_profile is not None and mode == "quick" and not function_request
+                digest = hashlib.sha256() if not function_request and not shared else None
                 with path.open("xb") as stream:
                     remaining = size
                     while remaining:
@@ -330,11 +343,6 @@ class Handler(BaseHTTPRequestHandler):
                         if digest is not None:
                             digest.update(block)
                         remaining -= len(block)
-                saved = None
-                shared = self.server.active_profile is not None and mode == "quick" and not function_request
-                if digest is not None and not shared:
-                    saved = self.server.reports.find_upload(digest.hexdigest(), filename, size,
-                                                            deep=mode == "deep", sandbox=sandbox == "1")
                 if function_request:
                     report = decompile(path, original, rva, Path(tmp), self.server.out,
                                        ghidra_session=self.server.ghidra_session)
@@ -343,14 +351,10 @@ class Handler(BaseHTTPRequestHandler):
                                             profile=self.server.active_profile)
                     report_source = {"HIT": "server_hit", "MISS": "server_miss",
                                      "BYPASS": "server_bypass"}.get(report.get("server_cache"), "server")
-                elif saved is not None:
-                    report, report_created_at = saved
-                    report_source = "local_db"
                 else:
-                    report_source = "local_new"
-                    report, _ = analyze(path, self.server.out, display_name=filename,
-                                        deep=mode == "deep", sandbox=sandbox == "1",
-                                        ghidra_session=self.server.ghidra_session)
+                    report, report_created_at, report_source = self.server.analyze_local(
+                        path, digest.hexdigest(), filename, size,
+                        force=force == "1", deep=mode == "deep", sandbox=sandbox == "1")
         except ValueError as exc:
             return self.error(400, str(exc))
         except ArtifactStorageError as exc:

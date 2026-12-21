@@ -129,6 +129,89 @@ class DatabaseTests(unittest.TestCase):
         path.write_bytes(data)
         return analyze(path, self.root / "out")[0]
 
+    def test_upload_waits_for_reanalysis_in_another_ui(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from http.client import HTTPConnection
+        from decompai.ui import LocalServer
+
+        body = EXAMPLE.read_bytes()
+        original = self.scan(body)
+        started = threading.Event()
+        release = threading.Event()
+
+        def delayed_analysis(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return analyze(*args, **kwargs)
+
+        def upload(server, force):
+            headers = {"Content-Type": "application/octet-stream", "X-File-Name": "sample.bin",
+                       "X-Force-Reanalysis": force}
+            client = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            try:
+                client.request("POST", "/api/analyze", body, headers)
+                response = client.getresponse()
+                self.assertEqual(response.status, 200)
+                return response.getheader("X-Report-Source"), json.loads(response.read())
+            finally:
+                client.close()
+
+        with patch("decompai.connection.load", return_value=None):
+            alice, bob = [LocalServer(0, self.root / name) for name in ("alice", "bob")]
+        for server in (alice, bob):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+        with patch("decompai.ui.analyze", side_effect=delayed_analysis) as scan, ThreadPoolExecutor(2) as pool:
+            refresh = pool.submit(upload, alice, "1")
+            try:
+                self.assertTrue(started.wait(5))
+                read = pool.submit(upload, bob, "0")
+                # Only release the writer once PostgreSQL sees the second client waiting.
+                with database.connect() as observer:
+                    deadline = time.monotonic() + 3
+                    while not observer.execute("""
+                        SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+                        AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                    """).fetchone():
+                        self.assertFalse(read.done(), "Upload returned before reanalysis finished")
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+            finally:
+                release.set()
+            source, fresh = refresh.result()
+            self.assertEqual(source, "local_new")
+            self.assertNotEqual(fresh["run_id"], original["run_id"])
+            source, cached = read.result()
+            self.assertEqual(source, "local_db")
+            self.assertEqual(cached["run_id"], fresh["run_id"])
+            self.assertEqual(cached, fresh)
+            self.assertEqual(scan.call_count, 1)
+        with database.connect() as conn:
+            rows = conn.execute("SELECT run_id FROM analysis_runs").fetchall()
+        self.assertCountEqual([row["run_id"] for row in rows], [original["run_id"], fresh["run_id"]])
+
+    def test_upload_lock_is_per_file_and_released_after_failure(self):
+        from decompai.database.artifacts import upload_lock
+
+        with database.connect() as observer:
+            def available(digest):
+                return observer.execute(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS free", (digest,)
+                ).fetchone()["free"]
+
+            with self.assertRaisesRegex(RuntimeError, "worker failed"):
+                with upload_lock("a" * 64):
+                    self.assertFalse(available("a" * 64))
+                    self.assertTrue(available("b" * 64))
+                    raise RuntimeError("worker failed")
+            # Closing the writer's session can take a moment on the server.
+            observer.execute("SET LOCAL lock_timeout = '2s'")
+            observer.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("a" * 64,))
+
     def test_upload_reuses_newest_compatible_snapshot_and_artifacts(self):
         from tests.test_ghidra_cache import export
 
