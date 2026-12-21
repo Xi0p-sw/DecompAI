@@ -16,12 +16,26 @@ const stageNames = [
   ["sandbox", "Песочница Speakeasy", "Эмуляция"],
 ];
 const stateNames = {
-  waiting: ["·", "Ожидание"], skipped: ["–", "Пропущено"],
+  waiting: ["·", "Ожидание"], skipped: ["–", "Не запускалось"],
+  disabled: ["–", "Не настроено"], missing: ["?", "Нет данных"],
   completed: ["✓", "Выполнено"], partial: ["~", "Частично"], failed: ["!", "Ошибка"],
   timeout: ["!", "Лимит времени"], limit: ["!", "Остановлено по лимиту"], unavailable: ["–", "Недоступно"],
 };
 let report = null;
+let quickView = false;
+
+// Finding and evidence IDs are scoped to a single analysis run.
+function publishedAssessment() {
+  const data = report?.shared_deep?.report?.assessment;
+  return data?.verdict && Array.isArray(data.findings) && Array.isArray(data.evidence) ? data : null;
+}
+
+function activeAssessment() {
+  return (!quickView && publishedAssessment()) || report;
+}
+
 let savedReportDate = null;
+let reportSource = null;
 let busy = false;
 let selectedFile = null;
 let deepMode = false;
@@ -87,25 +101,94 @@ function updateAnalyzeButton() {
   byId("sandbox-note").hidden = !sandbox;
 }
 
+const indicatorStages = new Set(["database_hash", "external_yara", "certificate_lookup"]);
+
+function partialReason(result, key) {
+  const limits = result.limits || [], warnings = result.warnings || [];
+  const first = (rows, pattern) => rows.find(value => pattern.test(value));
+  const strings = first(limits, /строк|ASCII|UTF-16/i);
+  if (key === "strings") return strings || "Часть строк длиннее лимита или закончился бюджет извлечения строк.";
+  if (key === "context") return result.context_notes?.[0] || strings || "Проверены только доступные фрагменты строк и команд.";
+  if (key === "imports") return first(warnings, /импорт|IMPORT/i) || "Парсер не смог полностью прочитать таблицу импорта.";
+  if (key === "external_yara") return first(warnings, /YARA/i) || "Часть правил недоступна или список совпадений ограничен.";
+  if (key === "certificate_lookup") return first(warnings, /сертификат|PKCS/i) || "Не все сертификаты удалось извлечь для сравнения с блок-листом.";
+  if (key === "database_hash") return first(warnings, /баз[аы] индикатор/i) || "База индикаторов вернула неполный результат.";
+  if (key === "disassembly") {
+    const gaps = result.pe?.disassembly?.gaps || {};
+    const names = {indirect: "Косвенные переходы без известного адреса", overlap: "Неоднозначные границы инструкций",
+      unmapped: "Адреса за пределами исполняемого кода", undecodable: "Нераспознанные инструкции",
+      invalid_metadata: "Повреждённые записи функций или TLS", instruction_limit: "Достигнут лимит инструкций",
+      function_table_limit: "Достигнут лимит таблицы функций", tls_callback_limit: "Достигнут лимит TLS"};
+    return Object.entries(gaps).map(([id, n]) => (names[id] || id) + " · " + n).join(". ") ||
+      "Не удалось восстановить все пути исполнения. См. ограничения в сведениях о файле.";
+  }
+  if (key === "code_features") {
+    const names = {strings: "лимит строк", code_bytes: "лимит байтов кода", instructions: "лимит инструкций",
+      decode_gaps: "пропуски декодирования", calls: "лимит вызовов", memory: "лимит отслеживаемой памяти"};
+    return (result.code_features?.limits || []).map(id => names[id] || id).join(", ") ||
+      "Часть кода недоступна для анализа констант.";
+  }
+  if (key === "threat_classification") {
+    const gaps = [["imports", "импорты"], ["threat_strings", "строки"], ["code_features", "код"]]
+      .filter(([id]) => result.stages?.[id] && result.stages[id] !== "completed").map(([, name]) => name);
+    return gaps.length ? "Не полностью проверены " + gaps.join(", ") + "." : "Для классификации доступны не все статические признаки.";
+  }
+  return result[key]?.limits?.[0] || result[key]?.reason || "Часть данных недоступна. См. ограничения в сведениях о файле.";
+}
+
+function stageInfo(result, key) {
+  if (!result) return {status: "waiting"};
+  const published = ["ghidra", "sandbox"].includes(key) && result.shared_deep?.report?.[key];
+  if (published) return {status: published.status, shared: true,
+    reason: published.limits?.[0] || published.reason || "Опубликовано доверенным клиентом."};
+  if (key === "ghidra" && result.server_run_id && result.stages?.ghidra === "skipped" && result.server_cache)
+    return {status: "skipped", reason: "Для этого SHA-256 нет опубликованного разбора Ghidra."};
+  if (key === "sandbox" && result.server_run_id && result.stages?.sandbox === "skipped" && result.server_cache)
+    return {status: "skipped", reason: "Для этого SHA-256 нет опубликованной эмуляции. Для запуска выберите песочницу перед углублённым анализом."};
+  const status = result.stages?.[key];
+  if (status === "partial") return {status, reason: partialReason(result, key)};
+  const db = result.database?.status;
+  if (indicatorStages.has(key) && !status) {
+    if (db === "disabled") return {status: "disabled", reason: result.server_run_id
+      ? "Сервер не использовал PostgreSQL. Для локальной проверки индикаторов нужны файл и настроенная база."
+      : "Для этой проверки нужна база индикаторов PostgreSQL."};
+    if (db === "failed") return {status: "unavailable", reason: "База индикаторов недоступна или набор правил неполный."};
+  }
+  if ((!status || status === "skipped") && key === "sandbox" && result.sandbox && !result.sandbox.requested)
+    return {status: status || "missing", reason: "Для эмуляции выберите песочницу перед углублённым анализом."};
+  if (!status || ["skipped", "failed", "unavailable", "timeout", "limit"].includes(status)) {
+    const reason = result[key]?.reason
+      || (result.static_error && "Статический анализ прерван.")
+      || (result.input_status !== "supported" && result.input_reason)
+      || (!status && "Статус этого этапа отсутствует в отчёте.");
+    return {status: status || "missing", reason};
+  }
+  return {status};
+}
+
 function showStages() {
   const rows = stageNames.map(([key, label, code]) => {
-    const status = report ? report.stages[key] || "skipped" : "waiting";
+    const {status, reason, shared} = stageInfo(report, key);
     const [icon, name] = stateNames[status] || ["!", status];
     const row = element("div", undefined, "stage");
     const title = element("span", label);
-    title.append(element("code", code));
+    const local = indicatorStages.has(key) && report?.indicator_source === "local";
+    title.append(element("code", shared ? code + " · от клиента" : local ? code + " · локально" : code));
+    if (reason) title.append(element("small", reason, "stage-reason"));
     const badge = element("span", undefined, "state " + status);
     badge.append(element("b", icon), name);
     row.append(title, badge);
     return row;
   });
   byId("stages").replaceChildren(...rows);
-  byId("stage-summary").textContent = stageNames.length + " этапов";
+  const partial = stageNames.filter(([key]) => stageInfo(report, key).status === "partial").length;
+  byId("stage-summary").textContent = stageNames.length + " этапов" + (partial ? " · частично " + partial : "");
 }
 
 function jumpToFinding(id) {
   usePanel("evidence");
   const node = byId("proof-" + id);
+  if (!node) return;
   node.open = true;
   node.querySelector("summary").focus();
   node.scrollIntoView({block: "center"});
@@ -132,7 +215,8 @@ function renderThreatTypes(parent, result) {
     }
     parent.append(card);
   }
-  const info = result.threat_classification;
+  const info = result.threat_classification || (result === publishedAssessment()
+    ? {status: result.stages?.threat_classification} : null);
   if (!info) parent.append(empty("Отчёт создан прежней версией. Для определения типа перезапустите сервер и выполните реанализ."));
   if (info?.status === "partial") parent.append(empty("Классификация частичная: часть импортов, строк или кода недоступна."));
   if (info?.reason) parent.append(empty(info.reason));
@@ -145,7 +229,8 @@ function savedReportNotice() {
 }
 
 function showDetection() {
-  const sandbox = report?.sandbox;
+  const result = activeAssessment();
+  const sandbox = result === report ? report?.sandbox : report.shared_deep.report.sandbox;
   const sandboxStatus = sandbox?.status;
   const insufficient = sandbox?.data_status === "insufficient"
     || sandbox?.anti_analysis?.data_status === "insufficient";
@@ -157,17 +242,22 @@ function showDetection() {
     : sandboxStatus === "failed" ? (insufficient
       ? " Недостаточно данных: песочница не наблюдала выполнение программы."
       : " Песочница Speakeasy завершилась ошибкой.")
-    : report?.route === "needs_sandbox" ? " Песочница не запускалась." : "";
+    : result?.route === "needs_sandbox" ? " Песочница не запускалась." : "";
   byId("notice").lastElementChild.textContent = report
-    ? (savedReportDate ? savedReportNotice() : "") + report.reason + suffix
+    ? (savedReportDate ? savedReportNotice() : "") + (result.reason || "") + suffix
+    : document.body?.dataset?.remote && !deepMode ? "Отчёт будет доступен всем пользователям с ключом API."
     : busy ? "Идёт статический анализ файла на этом компьютере."
            : "Файл анализируется на этом компьютере без запуска программы.";
   const matches = byId("matches");
   matches.replaceChildren();
-  if (report?.findings.length) {
+  if (result?.findings.length) {
     const list = element("div", undefined, "finding");
-    for (const finding of report.findings) {
-      if (finding.rule === "SANDBOX_EVENT" && finding.kind === "observation") continue;
+    const observations = [];
+    for (const finding of result.findings) {
+      if (finding.rule === "SANDBOX_EVENT" && finding.kind === "observation") {
+        observations.push(finding);
+        continue;
+      }
       const line = element("div", undefined, "finding-body");
       const button = element("button", finding.rule + " →", "proof-link");
       button.onclick = () => jumpToFinding(finding.id);
@@ -175,9 +265,9 @@ function showDetection() {
       line.append(button, element("span", finding.strength, "tag"), element("p", finding.description));
       list.append(line);
     }
-    if (sandbox?.evidence_ids?.length) {
-      const link = element("button", "Наблюдения Speakeasy · " + sandbox.evidence_ids.length + " →", "proof-link");
-      link.onclick = () => usePanel("evidence");
+    if (observations.length) {
+      const link = element("button", "Наблюдения Speakeasy · " + observations.length + " →", "proof-link");
+      link.onclick = () => jumpToFinding(observations[0].id);
       list.append(link);
     }
     matches.append(list);
@@ -216,6 +306,9 @@ function showDetails() {
   const properties = report.properties || {};
   const pe = properties.pe || report.pe;
   const values = [
+    ["Источник отчёта", analysisSource(report, false, false, false)],
+    ["ID отчёта на компьютере", report.run_id],
+    ...(report.server_run_id ? [["ID анализа на сервере", report.server_run_id]] : []),
     ["Имя", report.filename], ["SHA-256", report.sha256 || "Не вычислен"],
     ["SHA-1", properties.hashes?.sha1 || "—"], ["MD5", properties.hashes?.md5 || "—"],
     ["Тип содержимого", properties.content_type || "—"],
@@ -258,24 +351,29 @@ function showDetails() {
 }
 
 function showEvidence() {
+  const result = activeAssessment();
   const list = byId("evidence-content");
   list.replaceChildren();
-  if (!report) return list.append(empty("После проверки здесь появятся сработавшие правила и связанные с ними байты."));
-  if (!report.findings.length) return list.append(empty("В отчёте нет находок. " + report.reason));
-  const evidence = new Map(report.evidence.map(e => [e.id, e]));
+  if (!result) return list.append(empty("После проверки здесь появятся сработавшие правила и связанные с ними байты."));
+  if (!result.findings.length) return list.append(empty("В отчёте нет находок. " + result.reason));
+  const evidence = new Map(result.evidence.map(e => [e.id, e]));
   const origins = {static: "Статический анализ", emulation: "Эмуляция Speakeasy",
     external_telemetry: "Внешняя телеметрия"};
-  for (const finding of report.findings) {
+  for (const finding of result.findings) {
     const card = element("details", undefined, "finding");
     card.id = "proof-" + finding.id;
-    const event = finding.kind === "observation" && evidence.get(finding.evidence_ids[0]);
+    const event = finding.kind === "observation" && evidence.get(finding.evidence_ids?.[0]);
     const label = event ? [event.record_id, event.fact, event.mode, event.subject].filter(Boolean).join(" · ") : finding.rule;
     const title = element("summary", finding.id + " · " + label);
     title.append(element("span", finding.strength, "tag"));
     const body = element("div", undefined, "finding-body");
     body.append(element("p", finding.description));
-    for (const ref of finding.evidence_ids) {
+    for (const ref of finding.evidence_ids || []) {
       const ev = evidence.get(ref);
+      if (!ev) {
+        body.append(empty("Доказательство " + ref + " отсутствует в отчёте."));
+        continue;
+      }
       const proof = element("div", undefined, "proof");
       proof.append(element("b", [ev.id, origins[ev.provenance], ev.source].filter(Boolean).join(" · ")), element("p", ev.fact));
       const coord = [];
@@ -309,12 +407,13 @@ function showEvidence() {
 }
 
 function showHeuristic() {
-  const rating = report?.heuristic;
+  const result = activeAssessment();
+  const rating = result?.heuristic;
   const levels = {low: "Низкий", elevated: "Повышенный", high: "Высокий", very_high: "Очень высокий", unavailable: "Недостаточно данных"};
   byId("heuristic-score").textContent = rating?.score ?? "—";
   byId("heuristic-meter").className = "heuristic-meter " + (rating?.level || "unavailable");
   byId("heuristic-level").textContent = rating ? levels[rating.level] || "" : "";
-  const localMatch = (report?.findings || []).some(f => f.rule === "DATABASE_HEURISTIC_SHA256");
+  const localMatch = (result?.findings || []).some(f => f.rule === "DATABASE_HEURISTIC_SHA256");
   const description = rating ? "Баллы подозрительных признаков, не вероятность заражения. Низкий балл не подтверждает безопасность." : (busy
     ? deepMode ? "Ghidra восстанавливает функции и связи вызовов. Лимит — 120 секунд." : "Собираем статические признаки файла…"
     : "Оценка подозрительных признаков появится после проверки файла.");
@@ -373,9 +472,16 @@ function renderFunctionCode(parent, fn) {
 
 function paintFunctionRequest(slot) {
   const rva = Number(slot.dataset.rva);
-  const result = report?.ghidra?.function_details?.[rva];
-  const fn = result?.functions?.[0] || report?.ghidra?.functions?.find(item => item.rva === rva);
+  const published = report?.shared_deep?.report?.ghidra;
+  const deep = published || report?.ghidra;
+  const result = deep?.function_details?.[rva];
+  const fn = result?.functions?.[0] || deep?.functions?.find(item => item.rva === rva);
   slot.replaceChildren();
+  if (published) {
+    if (result) renderFunctionCode(slot, fn);
+    else slot.append(empty("Код этой функции не опубликован. Для декомпиляции нужен локальный углублённый анализ."));
+    return;
+  }
   const button = element("button", functionJob === rva ? "Декомпилируем…" : result ? "Повторить декомпиляцию" : "Декомпилировать по RVA", "proof-link");
   button.disabled = busy || !selectedFile || !engine?.available;
   button.hidden = result?.status === "completed";
@@ -436,7 +542,9 @@ async function decompileFunction(rva) {
 function showGhidra() {
   const body = byId("ghidra-content");
   body.replaceChildren();
-  const deep = report?.ghidra;
+  const published = report?.shared_deep?.report?.ghidra;
+  const deep = published || report?.ghidra;
+  if (published) body.append(empty("Опубликованный разбор Ghidra · ключ #" + report.shared_deep.info.author));
   if (!deep) return body.append(empty("Загрузите файл и выберите «Углублённый анализ». Здесь появится граф вызовов. Код выбранной функции можно получить по кнопке «Декомпилировать по RVA»."));
   body.append(element("p", deep.reason, "notice"));
   if (savedReportDate) body.append(empty(savedReportNotice()));
@@ -447,7 +555,7 @@ function showGhidra() {
     body.append(empty("Всего функций с учётом внешних: " + deep.function_count + " · разобрано функций в файле: " + deep.exported_functions
       + " · разрешённых ссылок вызова: " + (deep.call_count ?? "—")
       + " · неразрешённых вызовов: " + deep.unresolved_calls));
-    body.append(empty("ASM и C-псевдокод доступны по кнопке «Декомпилировать по RVA» в карточке функции. Ссылки вызовов не доказывают выполнение и значения аргументов."));
+    if (!published) body.append(empty("ASM и C-псевдокод доступны по кнопке «Декомпилировать по RVA» в карточке функции. Ссылки вызовов не доказывают выполнение и значения аргументов."));
   }
   detailList(body, "Ограничения Ghidra", deep.limits || []);
   if (deep.log_tail) detailList(body, "Протокол ошибки Ghidra", [deep.log_tail]);
@@ -463,7 +571,10 @@ function showGhidra() {
     card.append(content);
     body.append(card);
   }
-  if (["completed", "partial"].includes(deep.status)) renderCallGraph(graphSlot, deep, report.findings);
+  if (["completed", "partial"].includes(deep.status)) {
+    const source = published ? publishedAssessment() : report;
+    renderCallGraph(graphSlot, deep, source === activeAssessment() ? source.findings : []);
+  }
 }
 
 const SANDBOX_FILTERS = [
@@ -787,12 +898,14 @@ async function loadSandboxEvents(runId, slot) {
 function showSandbox() {
   const body = byId("sandbox-content");
   body.replaceChildren();
-  const sandbox = report?.sandbox;
+  const published = report?.shared_deep?.report?.sandbox;
+  const sandbox = published || report?.sandbox;
+  if (published) body.append(empty("Опубликованная эмуляция · ключ #" + report.shared_deep.info.author));
   if (!report) return body.append(empty("Загрузите файл и выберите «Полный анализ» с включённой песочницей."));
   if (!sandbox) return body.append(empty("Песочница не запускалась."));
   if (savedReportDate) body.append(empty(savedReportNotice()));
   body.append(element("p", sandbox.reason || "", "notice"));
-  if (sandbox.status === "skipped" || sandbox.run_id == null) return;
+  if (sandbox.status === "skipped" || (!published && sandbox.run_id == null)) return;
   const [icon, label] = stateNames[sandbox.status] || ["!", sandbox.status || "неизвестно"];
   const backend = sandbox.backend || {};
   const counts = sandbox.counts || {};
@@ -825,7 +938,11 @@ function showSandbox() {
   if (sandbox.warnings?.length) detailList(body, "Предупреждения", sandbox.warnings);
   if (sandbox.errors?.length) detailList(body, "Ошибки", sandbox.errors.map(e =>
     (e.api_name ? e.api_name + ": " : "") + (e.message || e.type || "ошибка")));
-  if (/^[a-f0-9]{32}$/.test(sandbox.run_id)) {
+  if (published) {
+    const slot = element("div");
+    body.append(element("h2", "События эмуляции", "panel-title"), slot);
+    renderSandboxEvents(report.shared_deep.report.events, slot);
+  } else if (/^[a-f0-9]{32}$/.test(sandbox.run_id)) {
     const links = element("div", undefined, "sandbox-links");
     links.append(element("span", "Артефакты: "));
     for (const name of ["sandbox.json", "events.jsonl", "summary.txt", "trace.json"]) {
@@ -842,26 +959,82 @@ function showSandbox() {
   }
 }
 
-function updateReport(file) {
-  renderThreatTypes(byId("threat-types"), report);
+function analysisSource(result, shared, pending, deep) {
+  if (pending) {
+    if (deep) return "Углублённый анализ выполняется на этом компьютере.";
+    if (shared) return "Запрашиваем отчёт у общего сервера…";
+    return "Проверяем файл на этом компьютере…";
+  }
+  if (!result) return shared
+    ? "Быстрый анализ отправляет SHA-256 и при необходимости файл на общий сервер."
+    : document.body?.dataset?.configured
+      ? "Локальный режим. Файл и SHA-256 не отправляются на общий сервер."
+      : "Локальный режим. Нажмите «Подключение», чтобы использовать общий сервер.";
+  if (reportSource === "local_db" || savedReportDate)
+    return "Локальная база PostgreSQL · готовый отчёт без повторного анализа.";
+  if (reportSource === "local_new" || !result.server_run_id)
+    return "Новый локальный анализ · файл проверен на этом компьютере.";
+  const extra = result.indicator_source === "local" ? " Индикаторы — локальная PostgreSQL." : "";
+  if (result.server_cache === "HIT") return "Общий сервер · готовый отчёт из кэша (HIT)." + extra;
+  if (result.server_cache === "MISS") return "Общий сервер · выполнен новый анализ (MISS)." + extra;
+  if (result.server_cache === "BYPASS") return "Общий сервер · отчёт не сохранён в кэше (BYPASS)." + extra;
+  return "Источник отчёта — общий сервер." + extra;
+}
+
+function renderAssessment() {
+  const published = publishedAssessment();
+  const result = activeAssessment();
+  byId("assessment-switch").hidden = !published;
+  if (published) {
+    const deep = byId("assessment-deep"), quick = byId("assessment-quick");
+    deep.textContent = "Углублённый · " + published.findings.length + " · ключ #" + report.shared_deep.info.author;
+    quick.textContent = "Быстрый · " + report.findings.length;
+    byId("quick-verdict").textContent = "Быстрый анализ · " + report.verdict + " · балл " + (report.heuristic?.score ?? "—");
+    for (const [button, isQuick] of [[deep, false], [quick, true]]) {
+      button.disabled = busy;
+      button.setAttribute("aria-pressed", String(isQuick === quickView));
+      button.onclick = () => {
+        if (busy || isQuick === quickView) return;
+        quickView = isQuick;
+        updateReport();
+      };
+    }
+  }
+  byId("txt-label").textContent = published ? "TXT с ASM · быстрый" : "TXT с ASM";
+  renderThreatTypes(byId("threat-types"), result);
   let status = "Ожидание файла", tone = "";
   if (busy) {
     status = sandboxMode ? "Полный анализ: Ghidra + песочница…" : deepMode ? "Углублённый анализ Ghidra…" : "Анализируем файл…";
     tone = "busy";
   }
-  if (report) {
-    status = capitalize(report.verdict);
-    if (report.findings.some(f => f.kind === "known_sample")) tone = "bad";
-    else if (report.verdict === "признаков не обнаружено") tone = "good";
+  if (result) {
+    status = capitalize(result.verdict);
+    if (result.findings.some(f => f.kind === "known_sample")) tone = "bad";
+    else if (result.verdict === "признаков не обнаружено") tone = "good";
     else tone = "warn";
   }
   byId("status").lastElementChild.textContent = status;
   byId("status").className = tone;
   byId("gauge").className = "gauge " + tone;
-  const count = report?.findings.length;
+  const count = result?.findings.length;
   byId("count").textContent = count ?? "—";
   const nouns = {one: "находка", few: "находки", many: "находок"};
   byId("gauge").lastElementChild.textContent = nouns[new Intl.PluralRules("ru").select(count ?? 0)];
+  showDetection();
+  showEvidence();
+  showHeuristic();
+}
+
+function updateReport(file) {
+  byId("analysis-source").textContent = analysisSource(report, document.body?.dataset?.remote, busy, deepMode);
+  try {
+    renderAssessment();
+  } catch (error) {
+    if (activeAssessment() === report) throw error;
+    quickView = true;
+    renderAssessment();
+    showError("Не удалось показать оценку автора публикации. Открыта быстрая проверка.");
+  }
   byId("filename").textContent = report?.filename || file?.name || "Файл не выбран";
   byId("digest").textContent = report?.sha256 || "—";
   byId("copy").hidden = !report?.sha256;
@@ -872,12 +1045,45 @@ function updateReport(file) {
     byId("json-export").href = root + "/report.json";
     byId("txt-export").href = root + "/findings.txt";
   }
-  showDetection();
   showDetails();
-  showEvidence();
-  showHeuristic();
-  showGhidra();
-  showSandbox();
+  // An invalid third-party attachment must never hide the server's own verdict.
+  for (const [render, panel] of [[showGhidra, "ghidra-content"], [showSandbox, "sandbox-content"]]) {
+    try { render(); }
+    catch (error) {
+      if (!report?.shared_deep) throw error;
+      byId(panel).replaceChildren(empty("Публикацию не удалось отобразить. Серверный отчёт доступен отдельно."));
+    }
+  }
+  showSharing();
+}
+
+function showSharing() {
+  const bar = byId("deep-sharing");
+  bar.replaceChildren();
+  const shared = report?.shared_deep;
+  const local = !report?.server_run_id && (["completed", "partial"].includes(report?.ghidra?.status) || report?.sandbox?.requested);
+  bar.hidden = busy || !(shared || (local && document.body.dataset.remote));
+  if (bar.hidden) return;
+  function action(label, panel) {
+    const button = element("button", label, "secondary");
+    button.onclick = () => {
+      if (panel === "history-panel") byId("history-tab").click();
+      else usePanel(panel);
+      byId(panel).scrollIntoView({block: "start"});
+    };
+    bar.append(button);
+  }
+  if (!shared) {
+    bar.append(element("strong", "Локальный углублённый отчёт"));
+    action("Поделиться отчётом", "history-panel");
+    return;
+  }
+  const info = shared.info;
+  bar.append(element("strong", "Углублённый отчёт · ключ #" + info.author + " · " + info.created + " UTC"));
+  if (shared.report.ghidra) action("Функции Ghidra · " + info.functions, "ghidra-panel");
+  if (shared.report.sandbox) action("Эмуляция · " + info.events, "sandbox-panel");
+  if (!publishedAssessment()) bar.append(empty("В публикации нет полной оценки. Открыта быстрая проверка."));
+  if (info.base_run_id !== report.server_run_id) bar.append(empty("Этот разбор опубликован до последнего серверного реанализа того же SHA-256."));
 }
 
 function showError(text) {
@@ -885,7 +1091,7 @@ function showError(text) {
   byId("error").hidden = !text;
 }
 async function analyzeFiles(files, mode = "quick", force = false) {
-  if (busy || !files.length) return;
+  if (busy || document.body?.dataset?.switching || !files.length) return;
   if (files.length !== 1) return showError("Выберите один файл для проверки.");
   const file = files[0];
   if (file.size > 32 * 1024 * 1024) return showError("Файл превышает лимит 32 МиБ. Выберите файл меньшего размера.");
@@ -915,12 +1121,15 @@ async function analyzeFiles(files, mode = "quick", force = false) {
   try {
     const response = await fetch("/api/analyze", {method: "POST", headers: {
       "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(file.name),
+      "X-Connection-Version": document.body?.dataset?.connection || "",
       "X-Analysis-Mode": mode, "X-Sandbox": useSandbox ? "1" : "0",
       "X-Force-Reanalysis": force ? "1" : "0",
     }, body: file});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Ошибка анализа.");
     report = result;
+    quickView = false;
+    reportSource = response.headers?.get("X-Report-Source") || null;
     savedReportDate = response.headers?.get("X-Report-Created-At") || null;
     reportMode = savedReportDate && result.ghidra?.export_complete ? "deep" : mode;
     if (mode === "deep") usePanel(useSandbox ? "sandbox-panel" : "ghidra-panel");
@@ -943,6 +1152,38 @@ function reanalyze() {
   if (!selectedFile || !report || busy) return;
   return analyzeFiles([selectedFile], reanalysisMode(), true);
 }
+
+byId("hash-search").onsubmit = async event => {
+  event.preventDefault();
+  if (busy || document.body.dataset.switching || !document.body.dataset.remote) return;
+  const digest = byId("hash-input").value.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(digest)) return showError("Введите SHA-256 из 64 шестнадцатеричных символов.");
+  showError("");
+  busy = true;
+  byId("browse").disabled = true;
+  byId("analysis-source").textContent = "Ищем отчёт по SHA-256…";
+  try {
+    const response = await fetch("/api/lookup", {method: "POST", headers: {
+      "X-Connection-Version": document.body.dataset.connection, "X-SHA256": digest
+    }});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Отчёт недоступен.");
+    selectedFile = savedReportDate = null;
+    deepMode = sandboxMode = false;
+    reportMode = "quick";
+    reportSource = "server_hit";
+    report = result;
+    quickView = false;
+    functionErrors.clear();
+    byId("elapsed").textContent = "";
+    usePanel("detection");
+  } catch (error) { showError(error.message); }
+  finally {
+    busy = false;
+    byId("browse").disabled = false;
+    updateReport();
+  }
+};
 
 byId("browse").onclick = () => byId("file").click();
 byId("reanalyze").onclick = reanalyze;

@@ -121,3 +121,69 @@ test('button stays disabled until a report and the original file are available',
   h.run('report = {pe: {architecture: "AMD64"}}; selectedFile = {name: "sample.exe"}; updateAnalyzeButton()');
   assert.equal(h.elements.get('reanalyze').disabled, false);
 });
+
+test('report source distinguishes a server cache hit from local analysis', () => {
+  const h = harness(async () => {});
+  assert.match(h.run('analysisSource(null, false, false, false)'), /Подключение/);
+  assert.match(h.run('analysisSource({server_run_id: "one", server_cache: "HIT"}, true)'), /HIT/);
+  assert.match(h.run('analysisSource({server_run_id: "two", server_cache: "MISS"}, true)'), /MISS/);
+  assert.match(h.run('analysisSource({}, true, false, true)'), /Новый локальный анализ/);
+});
+
+test('a local database lookup takes precedence over the original server cache metadata', async () => {
+  const h = harness(async () => ({
+    ok: true, headers: {get: name => name === "X-Report-Source" ? "local_db" : null},
+    json: async () => ({server_run_id: "one", server_cache: "MISS"})
+  }));
+  await h.run('analyzeFiles([{name: "sample.exe", size: 10}])');
+  assert.match(h.run('analysisSource(report)'), /Локальная база PostgreSQL/);
+});
+
+test('stage labels separate missing indicators, optional analysis and absent results', () => {
+  const h = harness(async () => {});
+  h.run('report = {server_run_id: "one", stages: {ghidra: "skipped", sandbox: "skipped"}, database: {status: "disabled"}, ghidra: {reason: "Не запрошено"}, sandbox: {}}');
+  for (const stage of ["database_hash", "external_yara", "certificate_lookup"]) {
+    const info = h.run('stageInfo(report, "' + stage + '")');
+    assert.equal(info.status, "disabled");
+    assert.match(info.reason, /PostgreSQL/);
+  }
+  assert.equal(h.run('stageInfo(report, "imports").status'), "missing");
+  assert.equal(h.run('stageInfo(report, "ghidra").reason'), "Не запрошено");
+  assert.match(h.run('stageInfo(report, "sandbox").reason'), /углублённым/);
+  h.run('report.indicator_source = "local"; report.server_cache = "HIT"; report.stages.database_hash = "completed"');
+  assert.match(h.run('analysisSource(report)'), /HIT.*локальная PostgreSQL/);
+  assert.equal(h.run('stageInfo(report, "database_hash").status'), "completed");
+});
+
+test('partial stages explain the actual coverage limit and its downstream impact', () => {
+  const {run} = harness(async () => {});
+  run(`report = {
+    stages: {context:"partial", strings:"partial", imports:"partial", disassembly:"partial",
+             code_features:"partial", threat_classification:"partial", external_yara:"partial"},
+    pe: {disassembly: {gaps: {indirect:3, undecodable:1}}},
+    code_features: {limits:["decode_gaps","instructions"]},
+    limits:["Достигнут общий лимит анализа строк (100)."],
+    warnings:["Парсер сообщил о проблеме при обработке DIRECTORY_ENTRY_IMPORT", "Внешние YARA: предел совпадений."]
+  }`);
+  for (const [name, reason] of Object.entries({
+    context:/лимит анализа строк/, strings:/лимит анализа строк/, imports:/DIRECTORY_ENTRY_IMPORT/,
+    disassembly:/Косвенные.*3.*Нераспознанные.*1/, code_features:/пропуски декодирования.*лимит инструкций/,
+    threat_classification:/импорты.*код/, external_yara:/предел совпадений/
+  })) {
+    const stage = run('stageInfo(report, "' + name + '")');
+    assert.equal(stage.status, 'partial');
+    assert.match(stage.reason, reason);
+  }
+});
+
+test('published stages carry provenance without changing server coverage', () => {
+  const {run} = harness(async () => {});
+  run(`report = {stages:{ghidra:"skipped",sandbox:"skipped"}, shared_deep:{report:{
+    ghidra:{status:"partial",limits:["Лимит экспорта"]},sandbox:{status:"completed"}
+  }}}`);
+  assert.equal(run('stageInfo(report, "ghidra").reason'), 'Лимит экспорта');
+  assert.equal(run('stageInfo(report, "ghidra").status'), 'partial');
+  assert.equal(run('stageInfo(report, "sandbox").shared'), true);
+  assert.equal(run('stageInfo(report, "sandbox").status'), 'completed');
+  assert.equal(run('report.stages.ghidra'), 'skipped');
+});

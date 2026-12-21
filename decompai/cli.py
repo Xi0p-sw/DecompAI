@@ -6,7 +6,7 @@ from pathlib import Path
 
 import psycopg
 
-from . import database
+from . import connection, database, remote
 from .pipeline import analyze
 from .reporting import describe, safe
 from .static_analysis.supervisor import MAX_BYTES
@@ -74,14 +74,26 @@ def main():
         from .ui import serve
         try:
             serve(args.port, args.out, not args.no_browser, reuse_ghidra_project=args.reuse_ghidra_project)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             parser.exit(2, "Не удалось запустить интерфейс: " + safe(exc) + "\n")
         return 0
     try:
-        report, directory = analyze(args.file, args.out, args.static_only, args.trace, deep=args.deep,
-                                    retry_static=args.retry_static)
+        profile = None if args.deep or args.trace or args.static_only or args.retry_static else connection.load()
+        if profile:
+            report, directory = remote.scan(args.file, args.out, args.file.name, profile=profile)
+        else:
+            report, directory = analyze(args.file, args.out, args.static_only, args.trace, deep=args.deep,
+                                        retry_static=args.retry_static)
+    except ValueError as exc:
+        parser.exit(2, safe(exc) + "\n")
     except OSError as exc:
         parser.exit(2, "Не удалось записать отчёт: " + safe(exc) + "\n")
+    if report.get("server_run_id"):
+        print("Общий сервер", report["server_cache"], "· server_run_id", safe(report["server_run_id"]))
+    else:
+        print("Новый локальный анализ · run_id", safe(report["run_id"]))
+    if report.get("indicator_source") == "local":
+        print("Источник индикаторов — локальная PostgreSQL.")
     print(report["verdict"], "—", safe(report["reason"]))
     if report.get("classes"):
         print("Типы угроз (гипотезы): " + "; ".join(

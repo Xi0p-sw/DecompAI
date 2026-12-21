@@ -1,0 +1,82 @@
+* { box-sizing: border-box }
+:root { --ink:#f4f6ed; --lime:#d4f53c; --edge:#343935; --muted:#acb6af; background:#0b0d0c; color:var(--ink); font:15px/1.55 system-ui,sans-serif }
+body,h1,h2,p { margin:0 }
+[hidden] { display:none !important }
+.wrap { width:min(92%, 980px); margin:auto }
+header { background:#050605; border-bottom:1px solid var(--edge) }
+.bar,.brand,.row { display:flex; align-items:center; gap:14px }
+.bar { height:76px; gap:25px }
+.brand { font:24px monospace; margin-right:auto; letter-spacing:-1px; gap:0 }
+svg { margin-right:12px }
+small,.brand span,svg,em,a:hover,summary { color:var(--lime); font-style:normal }
+small { font:13px monospace; text-transform:uppercase; letter-spacing:2px }
+a { color:var(--ink); text-decoration:none }
+#login, #login:not([hidden]) ~ #error { max-width:410px; margin:0 auto }
+#login { padding-top:10vh }
+#signin h1 { font-size:42px; margin:0 }
+h1 { margin:20px 0; font-size:clamp(44px,6.6vw,82px); line-height:1; letter-spacing:-.06em }
+h2 { font-size:21px; letter-spacing:-.03em; margin-right:auto }
+p,footer,#count { color:var(--muted) }
+.intro p { font-size:18px; max-width:370px }
+.card { background:#151917; border:1px solid var(--edge); border-radius:14px; padding:clamp(20px,3vw,34px); margin:28px 0 }
+label { display:block; font-size:14px; margin-bottom:9px }
+#signin label { margin-top:26px }
+input,button,select { border:1px solid #444d46; color:inherit; border-radius:7px; padding:12px 16px; background:#202520; font:inherit }
+select { max-width:100%; min-width:0; font-size:14px }
+#role { flex-shrink:0 }
+#issue p,#totals,#activity { margin-top:12px; font-size:14px; overflow-wrap:anywhere }
+#activity { margin-bottom:12px }
+input { background:#0b0d0c; width:100%; min-width:0 }
+button,summary { cursor:pointer }
+button { font-weight:550; white-space:nowrap; font-size:14px }
+button:hover { border-color:var(--lime) }
+button:disabled { opacity:.6; cursor:wait }
+:focus-visible { outline:2px solid var(--lime); outline-offset:3px }
+.primary { color:#0e1009; background:var(--lime); border:0; padding:14px 22px }
+#signin button { width:100%; margin:18px 0 0 }
+details { font-size:14px }
+details p,#issued p { margin:12px 0 }
+code,#token { overflow-wrap:anywhere; font:14px/1.5 monospace }
+#panel { margin-top:45px }
+#issued { border-color:var(--lime) }
+#users { margin-top:16px }
+.user { border-top:1px solid var(--edge); padding:18px 0; flex-wrap:wrap }
+.user div { margin-right:auto; overflow-wrap:anywhere; max-width:100% }
+.user p,footer { font-size:13px }
+.user button,#error { color:#ffa49a }
+.user span { color:var(--lime); font-size:14px }
+.user.revoked span { color:var(--muted) }
+#error { margin:18px 0 }
+footer { border-top:1px solid var(--edge); padding:24px 0 42px }
+@media(max-width:720px) {
+  #login { display:block; padding:40px 0 0 }
+  .card .row { display:grid; grid-template-columns:minmax(0,1fr) }
+  .bar { gap:12px }
+  .brand { font-size:20px }
+  .user div { width:100% }
+}
+#panel { margin-bottom:44px }
+.heading,.storage .row,.pager { justify-content:space-between; flex-wrap:wrap }
+#panel h1 { font-size:clamp(34px,5vw,54px); margin:0 }
+.storage { margin:24px 0; padding:22px }
+.storage details { margin-top:10px }
+#space { color:var(--lime); font-variant-numeric:tabular-nums }
+#disk { accent-color:var(--lime); width:100%; height:12px; margin-top:12px }
+.tabs { gap:8px; border-bottom:1px solid var(--edge); margin-bottom:22px }
+.tabs button { border:0; border-radius:0; border-bottom:3px solid transparent; background:none; color:var(--muted) }
+.tabs button[aria-pressed=true] { border-color:var(--lime); color:var(--lime) }
+#digest { font:14px monospace }
+#report-status { font-size:14px; margin:20px 0 }
+#reports article { border-top:1px solid var(--edge); padding:19px 0 }
+#reports code { flex:1; min-width:0; user-select:all }
+#reports button { padding:6px 10px; font-size:13px }
+#reports p { margin:8px 0; overflow-wrap:anywhere; font-size:14px }
+#reports strong { font-weight:550; color:var(--ink) }
+#reports .deep { color:var(--lime) }
+#next { margin-left:auto }
+@media(max-width:720px) {
+  #search .row { flex-wrap:wrap; gap:8px }
+  #search button { flex:1 }
+  #reports .row { align-items:flex-start }
+  .storage .row { gap:4px }
+}
