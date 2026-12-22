@@ -29,7 +29,8 @@ public class DecompAIFunction extends HeadlessScript {
         result.add("functions", functions);
         if (analysisTimeoutOccurred()) {
             result.addProperty("analysis_timed_out", true);
-            limits.add("Автоанализ ограничен 50 секундами.");
+            String timeout = System.getenv("DECOMPAI_GHIDRA_ANALYSIS_SECONDS");
+            limits.add("Автоанализ ограничен " + (timeout == null || timeout.isBlank() ? "50" : timeout) + " секундами.");
         }
         Function fn = currentProgram.getFunctionManager().getFunctionAt(currentProgram.getImageBase().add(rva));
         if (fn == null || fn.isExternal()) {

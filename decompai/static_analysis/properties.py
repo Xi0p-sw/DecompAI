@@ -1,16 +1,15 @@
 """Bounded static properties and passive indicators for arbitrary file contents."""
 import hashlib
 import ipaddress
-import math
 import os
 import re
 from pathlib import Path
 import subprocess
-from collections import Counter
 from datetime import datetime, timezone
 
 import pefile
 
+from .entropy import entropy
 from .pe import extract_strings, read_imports, sections_of, string_previews, string_value
 
 PATTERNS = {
@@ -19,12 +18,6 @@ PATTERNS = {
     "ip": re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|(?<![\w:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![\w:])", re.I),
     "path": re.compile(r"(?:[a-z]:\\|\\\\|/(?:usr|etc|tmp|var|home|opt)/)[^\x00\r\n\"<>|]{1,240}", re.I),
 }
-
-
-def entropy(data):
-    if not data:
-        return 0.0
-    return round(-sum((n / len(data)) * math.log2(n / len(data)) for n in Counter(data).values()), 4)
 
 
 def indicators(strings):

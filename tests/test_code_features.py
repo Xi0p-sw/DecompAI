@@ -1,4 +1,5 @@
 """Static constant analysis on inert instruction bytes; nothing is executed."""
+import random
 import struct
 import unittest
 from unittest.mock import patch
@@ -80,6 +81,16 @@ class CodeFeatureTests(unittest.TestCase):
     def test_control_flow_does_not_merge_incompatible_constants(self):
         code = bytes.fromhex("b840000000 7500 50 6800300000 6800100000 6a00 ff1500304000 c3")
         self.assertFalse(fixture(code, name="VirtualAlloc")["code_features"]["signals"])
+
+    def test_high_entropy_code_is_skipped_explicitly_and_bounded(self):
+        code = random.Random(20261222).randbytes(2 * 1024 * 1024)
+        features = fixture(code)["code_features"]
+        self.assertEqual(features["status"], "partial")
+        self.assertIn("high_entropy", features["limits"])
+        self.assertGreater(features["high_entropy_bytes"], 1024 * 1024)
+        self.assertLess(features["instructions"], 1000)
+        self.assertEqual(features["strings"], [])
+        self.assertEqual(features["calls"], [])
 
 
 class CoverageAndCapabilityTests(unittest.TestCase):

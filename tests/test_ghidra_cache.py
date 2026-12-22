@@ -86,6 +86,74 @@ class CacheTests(unittest.TestCase):
             self.assertNotEqual(first, ghidra.analyzer_key("12.2"))
 
 
+class EntropyTests(unittest.TestCase):
+    @staticmethod
+    def report(sections, entry=0x1000):
+        return dict(sha256="a" * 64, pe=dict(architecture="x86", entry_rva=entry),
+                    properties=dict(pe=dict(sections=sections)), stages={}, warnings=[], limits=[])
+
+    def test_uniform_high_entropy_entry_skips_launcher_and_cache(self):
+        sections = [dict(name=".pack", rva=0x1000, offset=0, raw_size=8192,
+                         virtual_size=8192, rights="RX", entropy=8.0)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "sample.bin"
+            sample.write_bytes(bytes(range(256)) * 32)
+            r = self.report(sections)
+            with patch.object(ghidra, "availability", return_value=dict(available=True, version="test")), \
+                 patch.object(ghidra, "configuration", return_value=(Path("/configured"), "")), \
+                 patch.object(ghidra_cache, "load") as load, \
+                 patch.object(ghidra, "supervise") as runner:
+                ghidra.analyze(sample, r, root, requested=True)
+            load.assert_not_called()
+            runner.assert_not_called()
+            result = r["ghidra"]
+            self.assertEqual(result["status"], "skipped")
+            self.assertEqual(r["stages"]["ghidra"], "skipped")
+            self.assertIn("энтроп", result["reason"])
+            self.assertTrue(result["entropy_profile"]["skip_ghidra"])
+            self.assertEqual(result["functions"], [])
+            self.assertTrue(any("энтроп" in value for value in r["limits"]))
+
+    def test_mixed_high_entropy_section_uses_bounded_mode_and_reports_partial(self):
+        low, high = b"\x90" * 4096, bytes(range(256)) * 32
+        sections = [
+            dict(name=".text", rva=0x1000, offset=0, raw_size=len(low),
+                 virtual_size=len(low), rights="RX", entropy=0.0),
+            dict(name=".pack", rva=0x2000, offset=len(low), raw_size=len(high),
+                 virtual_size=len(high), rights="RX", entropy=8.0),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "sample.bin"
+            sample.write_bytes(low + high)
+            r = self.report(sections)
+            seen = {}
+
+            def run(command, directory, env, log):
+                seen.update(command=command, env=env)
+                log.write_text("log")
+                (directory / "ghidra.json").write_text(json.dumps(dict(
+                    sample_sha256="a" * 64, export_complete=True, process_completed=True,
+                    limits=["Анализ кода с высокой энтропией ограничен."],
+                    functions=[dict(name="entry", rva=4096, calls=[])])))
+                return "completed", ""
+
+            with patch.object(ghidra, "availability", return_value=dict(available=True, version="test")), \
+                 patch.object(ghidra, "configuration", return_value=(Path("/configured"), "")), \
+                 patch.object(ghidra_cache, "load", return_value=(None, "disabled")), \
+                 patch.object(ghidra, "supervise", side_effect=run):
+                ghidra.analyze(sample, r, root, requested=True)
+            self.assertEqual(seen["env"]["DECOMPAI_GHIDRA_ENTROPY"], "high")
+            self.assertEqual(seen["env"]["DECOMPAI_GHIDRA_OPAQUE_RANGES"], "8192:8192")
+            self.assertEqual(seen["env"]["DECOMPAI_GHIDRA_ANALYSIS_SECONDS"], "15")
+            index = seen["command"].index("-analysisTimeoutPerFile")
+            self.assertEqual(seen["command"][index + 1], "15")
+            self.assertEqual(r["ghidra"]["status"], "partial")
+            self.assertEqual(r["ghidra"]["entropy_profile"]["opaque_ranges"],
+                             [dict(rva=8192, size=8192)])
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.session = ProjectSession()

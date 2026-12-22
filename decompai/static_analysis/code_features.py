@@ -10,6 +10,7 @@ from collections import defaultdict
 import capstone
 from capstone import x86_const as x86
 
+from .entropy import high_entropy_ranges
 from .pe import mapped_size
 
 MAX_INSTRUCTIONS = 100000
@@ -18,6 +19,43 @@ MAX_MEMORY = 8192
 MAX_STRINGS = 256
 MAX_CALLS = 128
 RAW_DEVICE = re.compile(r"^\\\\\.\\(?:PhysicalDrive[0-9]+|[A-Z]:)$", re.I)
+
+
+def _iter_instructions(decoder, code, base, result):
+    """Decode one instruction at a time and skip opaque encrypted/packed windows.
+
+    A single-instruction decoder avoids Capstone's skip-data iterator, whose
+    detailed ``.byte`` instructions can retain gigabytes of metadata on random
+    input. Opaque windows are reported explicitly instead of decoded.
+    """
+    skips = high_entropy_ranges(code)
+    skip_index = 0
+    pos = 0
+    while pos < len(code):
+        if result["instructions"] >= MAX_INSTRUCTIONS:
+            result["limits"].append("instructions")
+            return
+        while skip_index < len(skips) and skips[skip_index][1] <= pos:
+            skip_index += 1
+        if skip_index < len(skips) and skips[skip_index][0] <= pos:
+            end = skips[skip_index][1]
+            result["high_entropy_bytes"] += end - pos
+            if "high_entropy" not in result["limits"]:
+                result["limits"].append("high_entropy")
+            pos = end
+            yield None
+            continue
+        ins = next(decoder.disasm(code[pos:pos + 15], base + pos, count=1), None)
+        if ins is None:
+            result["instructions"] += 1
+            if "decode_gaps" not in result["limits"]:
+                result["limits"].append("decode_gaps")
+            pos += 1
+            yield None
+            continue
+        result["instructions"] += 1
+        pos += ins.size
+        yield ins
 
 
 def inspect(data, report):
@@ -31,8 +69,8 @@ def inspect(data, report):
               for row in info.get("import_calls", []) if row.get("via_thunk_rva") is not None}
     decoder = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if wide else capstone.CS_MODE_32)
     decoder.detail = True
-    decoder.skipdata = True
-    result = dict(status="completed", instructions=0, strings=[], calls=[], signals=[], limits=[])
+    result = dict(status="completed", instructions=0, strings=[], calls=[], signals=[], limits=[],
+                  high_entropy_bytes=0)
     regs, memory, pushes = {}, {}, []
     seen = set()
 
@@ -168,15 +206,8 @@ def inspect(data, report):
             result["limits"].append("code_bytes")
         consumed += count
         code = data[section["offset"] + begin:section["offset"] + begin + count]
-        for ins in decoder.disasm(code, section["rva"] + begin):
-            if result["instructions"] >= MAX_INSTRUCTIONS:
-                result["limits"].append("instructions")
-                stop = True
-                break
-            result["instructions"] += 1
-            if not ins.id:
-                if "decode_gaps" not in result["limits"]:
-                    result["limits"].append("decode_gaps")
+        for ins in _iter_instructions(decoder, code, section["rva"] + begin, result):
+            if ins is None:
                 flush(); reset()
                 continue
             operands = ins.operands
@@ -288,6 +319,8 @@ def inspect(data, report):
                 if "memory" not in result["limits"]:
                     result["limits"].append("memory")
         flush()
+        if "instructions" in result["limits"]:
+            stop = True
         if stop or consumed >= MAX_CODE_BYTES:
             break
     if result["limits"]:

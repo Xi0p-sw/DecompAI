@@ -12,8 +12,11 @@ import psutil
 from .process import SECONDS, supervise
 from .projects import Project
 from ..database import ghidra_cache
+from ..static_analysis.entropy import analysis_profile
 
 MAX_RESULT = 8 * 1024 ** 2
+ANALYSIS_SECONDS = 50
+HIGH_ENTROPY_ANALYSIS_SECONDS = 15
 SCRIPTS = Path(__file__).with_name("scripts")
 
 
@@ -49,20 +52,23 @@ def availability():
 def analyzer_key(version):
     """Invalidate exports when the engine, analysis settings or exporters change."""
     digest = hashlib.sha256(version.encode())
-    for path in [Path(__file__), Path(__file__).with_name("process.py"), *sorted(SCRIPTS.glob("*.java"))]:
+    entropy_source = Path(__file__).resolve().parents[1] / "static_analysis" / "entropy.py"
+    for path in [Path(__file__), Path(__file__).with_name("process.py"), entropy_source,
+                 *sorted(SCRIPTS.glob("*.java"))]:
         digest.update(path.name.encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
 
-def _command(home, project, sample, output, rva, retain):
+def _command(home, project, sample, output, rva, retain, *, high_entropy=False):
     command = [str(headless_launcher(home)), str(project.path), "analysis"]
     if project.reused:
         command.extend(["-process", sample.name, "-noanalysis", "-readOnly"])
     else:
+        timeout = HIGH_ENTROPY_ANALYSIS_SECONDS if high_entropy else ANALYSIS_SECONDS
         command.extend(["-import", str(sample), "-preScript", "DecompAIConfigure.java",
                         "-loader-loadLibraries", "false", "-loader-linkExistingProjectLibraries", "false",
-                        "-loader-libraryLoadDepth", "0", "-analysisTimeoutPerFile", "50"])
+                        "-loader-libraryLoadDepth", "0", "-analysisTimeoutPerFile", str(timeout)])
         if not retain:
             command.append("-deleteProject")
     command.extend(["-max-cpu", "2", "-scriptPath", str(SCRIPTS), "-postScript"])
@@ -97,7 +103,7 @@ def _read_export(output, digest, rva, state, reason):
     return data
 
 
-def _run_headless(home, env, sample, directory, identity, rva, session):
+def _run_headless(home, env, sample, directory, identity, rva, session, *, high_entropy=False):
     output = directory / "ghidra.json"
     log = directory / "ghidra.log"
     _, digest, _ = identity
@@ -112,7 +118,8 @@ def _run_headless(home, env, sample, directory, identity, rva, session):
             workspace = session.open(identity)
         with workspace as current:
             output.unlink(missing_ok=True)
-            command = _command(home, current, sample, output, rva, session is not None)
+            command = _command(home, current, sample, output, rva, session is not None,
+                               high_entropy=high_entropy)
             if attempt:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -160,12 +167,22 @@ def analyze(sample, report, directory, requested=False, *, function_rva=None, se
             return
         home, java = configuration()
         result["version"] = tool["version"]
+        profile = analysis_profile(report, sample)
+        result["entropy_profile"] = profile
+        if profile["skip_ghidra"] and function_rva is None:
+            message = ("Ghidra не запускалась: исполняемый код имеет высокую энтропию "
+                       f"(порог {profile['threshold']}); упакованные или зашифрованные байты пропущены.")
+            result.update(status="skipped", reason=message, functions=[], limits=[message])
+            report["limits"].append("Ghidra: " + message)
+            report["stages"]["ghidra"] = "skipped"
+            return
         key = analyzer_key(tool["version"])
         cached, cache_status = ghidra_cache.access(ghidra_cache.load, report, report["sha256"], key, function_rva)
         result["cache"] = dict(status=cache_status)
         if cached is not None:
             result.clear()
             result.update(cached)
+            result["entropy_profile"] = profile
             result["cache"] = dict(status="hit", original_elapsed_seconds=cached.get("elapsed_seconds"))
             report["limits"].extend("Ghidra: " + value for value in result.get("limits", []))
             if result["status"] != "completed":
@@ -177,12 +194,24 @@ def analyze(sample, report, directory, requested=False, *, function_rva=None, se
         env.pop("JAVA_TOOL_OPTIONS", None)
         env.pop("JDK_JAVA_OPTIONS", None)
         env.pop("_JAVA_OPTIONS", None)
+        env.pop("DECOMPAI_GHIDRA_ENTROPY", None)
+        env.pop("DECOMPAI_GHIDRA_OPAQUE_RANGES", None)
         env["GHIDRA_HEADLESS_MAXMEM"] = "1024M"
+        high_entropy = bool(profile["detected"])
+        env["DECOMPAI_GHIDRA_ANALYSIS_SECONDS"] = str(
+            HIGH_ENTROPY_ANALYSIS_SECONDS if high_entropy else ANALYSIS_SECONDS)
+        if high_entropy:
+            env["DECOMPAI_GHIDRA_ENTROPY"] = "high"
+            ranges = profile.get("opaque_ranges") or []
+            if ranges:
+                env["DECOMPAI_GHIDRA_OPAQUE_RANGES"] = ",".join(
+                    f"{row['rva']}:{row['size']}" for row in ranges)
         if java:
             env["JAVA_HOME"] = str(java)
             env["PATH"] = str(Path(java) / "bin") + os.pathsep + env.get("PATH", "")
         identity = (report["run_id"] if session else None, report["sha256"], key)
-        data, reused = _run_headless(home, env, sample, directory, identity, function_rva, session)
+        data, reused = _run_headless(home, env, sample, directory, identity, function_rva, session,
+                                     high_entropy=high_entropy)
         result.update(data)
         if session is not None:
             result["cache"]["project_reused"] = reused

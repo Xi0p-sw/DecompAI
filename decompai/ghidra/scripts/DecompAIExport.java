@@ -31,9 +31,16 @@ public class DecompAIExport extends HeadlessScript {
         result.addProperty("export_complete", false);
         result.add("functions", functions);
         result.add("limits", limits);
+        if ("high".equals(System.getenv("DECOMPAI_GHIDRA_ENTROPY"))) {
+            String ranges = System.getenv("DECOMPAI_GHIDRA_OPAQUE_RANGES");
+            limits.add(ranges != null && !ranges.isBlank()
+                ? "Анализ кода с высокой энтропией ограничен; упакованные или зашифрованные блоки исключены."
+                : "Анализ кода с высокой энтропией ограничен.");
+        }
         if (analysisTimeoutOccurred()) {
             result.addProperty("analysis_timed_out", true);
-            limits.add("Автоанализ ограничен 50 секундами.");
+            String timeout = System.getenv("DECOMPAI_GHIDRA_ANALYSIS_SECONDS");
+            limits.add("Автоанализ ограничен " + (timeout == null || timeout.isBlank() ? "50" : timeout) + " секундами.");
         }
         FunctionManager manager = currentProgram.getFunctionManager();
         FunctionIterator iterator = manager.getFunctions(true);

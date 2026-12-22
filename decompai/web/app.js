@@ -124,7 +124,8 @@ function partialReason(result, key) {
   }
   if (key === "code_features") {
     const names = {strings: "лимит строк", code_bytes: "лимит байтов кода", instructions: "лимит инструкций",
-      decode_gaps: "пропуски декодирования", calls: "лимит вызовов", memory: "лимит отслеживаемой памяти"};
+      decode_gaps: "пропуски декодирования", calls: "лимит вызовов", memory: "лимит отслеживаемой памяти",
+      high_entropy: "пропущен код с высокой энтропией"};
     return (result.code_features?.limits || []).map(id => names[id] || id).join(", ") ||
       "Часть кода недоступна для анализа констант.";
   }
